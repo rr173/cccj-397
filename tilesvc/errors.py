@@ -129,3 +129,64 @@ class CompletionBlocked(TileServiceError):
             f"retraction {retraction_id} of version {version_id} is blocked by "
             f"{len(self.blockers)} replica(s): {self.blockers}"
         )
+
+
+# -------------------------------------------------------------- fulfillment
+class FulfillmentError(TileServiceError):
+    """Base class for paper-album allocation and fulfilment errors."""
+
+
+class InvalidBatch(FulfillmentError):
+    """A print batch is malformed, duplicated, or refers to unknown content."""
+
+
+class InvalidOrder(FulfillmentError):
+    """An album order is malformed or violates the local limits."""
+
+
+class InvalidPage(FulfillmentError):
+    """A page identifier is malformed, ambiguous, or absent from a version."""
+
+
+class UnknownBatch(FulfillmentError):
+    """No print batch with that id is registered."""
+
+
+class UnknownOrder(FulfillmentError):
+    """No album order with that id is registered."""
+
+
+class DuplicateId(FulfillmentError):
+    """A batch or order id is already in use."""
+
+
+class OrderLimitExceeded(FulfillmentError):
+    """The local instance already has the maximum number of open orders."""
+
+
+class PlanRequired(FulfillmentError):
+    """No allocation plan has been produced yet."""
+
+
+class PlanInvalid(FulfillmentError):
+    """The supplied allocation plan is no longer the current valid plan."""
+
+
+class ReservationExceeded(FulfillmentError):
+    """An outbound request asks for more albums than this order has reserved."""
+
+
+class InvalidShipment(FulfillmentError):
+    """An outbound request is malformed or does not form complete albums."""
+
+
+class BatchNotAvailable(FulfillmentError):
+    """A requested batch / quantity is withdrawn, quarantined, or short."""
+
+
+class IdempotencyConflict(FulfillmentError):
+    """The same outbound request id was already used with different content."""
+
+
+class VersionLocked(FulfillmentError):
+    """An order that has already shipped copies may not change version."""

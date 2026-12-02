@@ -163,6 +163,14 @@ class Publisher:
         self._retractions: Dict[str, Retraction] = {}
         self._retractions_for_version: Dict[int, List[str]] = {}
         self._retraction_seq = 0
+        # Optional callback (version_id, tiles, reason) invoked *outside* the
+        # publisher lock after any publish / retraction, so dependent services
+        # (e.g. paper-album fulfilment) can react without lock-order cycles.
+        self._fulfillment_retraction_hook = None
+        # Shared barrier between withdrawal recording and stock commits in
+        # dependent services (see fulfillment.allocate / ship / quarantine).
+        # Lock order for everyone: stock_lock -> service lock -> publisher lock.
+        self.stock_lock = threading.RLock()
 
     # --------------------------------------------------------------- auditing
     def audit_log(self) -> List[dict]:
@@ -353,7 +361,7 @@ class Publisher:
                 editor_provenance=dict(mv.editor_provenance),
                 notes=notes,
             )
-            return mv
+        return mv
 
     def publish_edits(
         self, base_version: int, edits: List[StagedEdit], notes: str = ""
@@ -538,49 +546,59 @@ class Publisher:
         ``tiles=None`` withdraws the whole version; otherwise only those
         tiles (and every index / cached image derived from them) are withheld.
         """
-        with self._lock:
-            mv = self.version(version_id)
-            if tiles is None:
-                tile_set: Optional[Set[TileKey]] = None
-            else:
-                tile_set = set(tiles)
-                missing = tile_set - set(mv.tiles)
-                if missing:
-                    raise PublishingError(
-                        f"cannot retract tiles that are not in version "
-                        f"{version_id}: {sorted(missing)}"
-                    )
-            self._retraction_seq += 1
-            rid = f"r{self._retraction_seq}-v{version_id}"
-            ret = Retraction(
-                retraction_id=rid,
-                version_id=version_id,
-                reason=reason,
-                requested_at=self.clock.now(),
-                requester=requester,
-                tiles=tile_set,
-                extra_replicas=set(extra_replicas or ()),
-            )
-            self._retractions[rid] = ret
-            self._retractions_for_version.setdefault(version_id, []).append(rid)
-            self._record(
-                "retraction_requested",
-                retraction_id=rid,
-                version_id=version_id,
-                reason=reason,
-                tiles=sorted(tile_set) if tile_set is not None else "ALL",
-                requester=requester,
-                extra_replicas=sorted(extra_replicas or ()),
-                live_credentials=sorted(
-                    c.replica_id
-                    for c in self._credentials.values()
-                    if c.version_id == version_id
-                    and not c.revoked
-                    and c.expires_at > self.clock.now()
-                ),
-                replica_statuses=self.replica_statuses(),
-            )
-            return ret
+        with self.stock_lock:
+            with self._lock:
+                mv = self.version(version_id)
+                if tiles is None:
+                    tile_set: Optional[Set[TileKey]] = None
+                else:
+                    tile_set = set(tiles)
+                    missing = tile_set - set(mv.tiles)
+                    if missing:
+                        raise PublishingError(
+                            f"cannot retract tiles that are not in version "
+                            f"{version_id}: {sorted(missing)}"
+                        )
+                self._retraction_seq += 1
+                rid = f"r{self._retraction_seq}-v{version_id}"
+                ret = Retraction(
+                    retraction_id=rid,
+                    version_id=version_id,
+                    reason=reason,
+                    requested_at=self.clock.now(),
+                    requester=requester,
+                    tiles=tile_set,
+                    extra_replicas=set(extra_replicas or ()),
+                )
+                self._retractions[rid] = ret
+                self._retractions_for_version.setdefault(version_id, []).append(rid)
+                self._record(
+                    "retraction_requested",
+                    retraction_id=rid,
+                    version_id=version_id,
+                    reason=reason,
+                    tiles=sorted(tile_set) if tile_set is not None else "ALL",
+                    requester=requester,
+                    extra_replicas=sorted(extra_replicas or ()),
+                    live_credentials=sorted(
+                        c.replica_id
+                        for c in self._credentials.values()
+                        if c.version_id == version_id
+                        and not c.revoked
+                        and c.expires_at > self.clock.now()
+                    ),
+                    replica_statuses=self.replica_statuses(),
+                )
+            # Notify dependent services outside the publisher lock but still
+            # inside stock_lock, so a concurrent stock commit cannot interleave
+            # between recording the withdrawal and invalidating plans that
+            # used the withdrawn page.  Allocation plans that depended on a
+            # now-unusable page are invalidated on the spot; the next
+            # allocation re-plans the undelivered remainders.
+            hook = self._fulfillment_retraction_hook
+            if hook is not None:
+                hook(version_id, tile_set, reason)
+        return ret
 
     def retract(self, version_id: int, **kwargs) -> Retraction:
         """Request a withdrawal and try to certify completion.

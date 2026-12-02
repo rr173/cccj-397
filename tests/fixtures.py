@@ -49,3 +49,27 @@ def make_world(ttl: float = 600.0, start: float = 0.0):
     publisher = Publisher(clock, credential_ttl=ttl)
     v1 = build_version_1(publisher)
     return clock, publisher, v1
+
+
+def make_fulfillment(ttl: float = 600.0, start: float = 0.0):
+    """World plus a fulfilment service with standard page ids for v1."""
+    from tilesvc.fulfillment import (
+        FulfillmentService,
+        composite_page,
+        index_page,
+        tile_page,
+    )
+
+    clock, publisher, v1 = make_world(ttl=ttl, start=start)
+    service = FulfillmentService(publisher, clock)
+    pages = {
+        "city": tile_page(0, 0, 0),
+        "forest": tile_page(0, 1, 0),
+        "coast": tile_page(1, 0, 0),
+        "river": tile_page(2, 0, 0),
+        "routes": index_page("routes"),
+        "coastal": index_page("coastal"),
+        "city-forest": composite_page("city-forest"),
+        "coast-image": composite_page("coast"),
+    }
+    return clock, publisher, v1, service, pages

@@ -16,12 +16,16 @@ A small, dependency-free Python model of a map-tile service that:
   emit a damaged response is blocked/stopped or its live read credential has
   expired;
 * provides a **simulated clock** and **multiple local replicas** for
-  deterministic testing.
+  deterministic testing;
+* accepts **paper-album printing orders** and provides **server-side allocation
+  and outbound fulfilment** (印刷批次, 配货, 出库回执) that reuses the live
+  withdrawal view: an album is only allocated/shipped from pages whose tile
+  (and, for indexes/composites, whose source tiles) is still live.
 
 Everything runs on standard library `unittest` (no pytest/pip required).
 
 ```
-python3 -I -m unittest discover -s tests -t .      # 24 tests
+python3 -I -m unittest discover -s tests -t .      # 94 tests
 ```
 
 ## Layout
@@ -34,6 +38,8 @@ python3 -I -m unittest discover -s tests -t .      # 24 tests
 | `tilesvc/publisher.py` | management: publish, merge editor patches, withdrawals, replica registry, audit log |
 | `tilesvc/replica.py` | local copy: serves pinned sessions, can be paused / detached / vetoed, queues + replays requests |
 | `tilesvc/errors.py` | typed errors (`Retracted`, `IndexContaminated`, `CompletionBlocked`, …) |
+| `tilesvc/fulfillment.py` | paper-album batches, orders, allocation plans, quarantine, outbound receipts and history |
+| `tilesvc/fulfillment_api.py` | thin dict-based callable facade for operators / other programs |
 
 ## Guarantees and where they are implemented
 
@@ -96,6 +102,84 @@ new credentials while detached (management could not account for them).
 request / blocker / completion is recorded with simulated time.
 `Publisher.receipt(v)` returns the immutable publication receipt.
 
+## Paper-album fulfilment (配货 / 出库)
+
+`tilesvc/fulfillment.py` adds local, printer-free fulfilment for printed
+topic atlases.  One *printed item* is exactly one page of one album; all
+data is in memory and driven by the same simulated clock.
+
+**Batches.** `FulfillmentService.register_batch(batch_id, version_id, page,
+printed)` registers a uniquely identified print run of one page (a tile,
+route index or composite) of a published version, with a positive item count.
+`quarantine_batch(batch_id, quantity)` isolates still-printed items of a
+batch: quarantined items are never allocated or shipped again.
+
+**Page ids.** Pages are named canonically `tile:z/x/y`, `index:key` and
+`composite:key`; helpers `tile_page`, `index_page`, `composite_page` build
+them and `parse_page` validates them.
+
+**Orders.** `place_order(order_id, accept_versions, pages, copies)` requires a
+unique id, a preference-ordered duplicate-free list of at most three
+published versions, a non-empty set of distinct page ids and a positive
+album count.  Every candidate version must contain every required page.
+All albums of one order use a single version and contain one item of each
+page.  At most 12 undelivered orders exist locally
+(`errors.OrderLimitExceeded`); delivered orders stop counting toward it.
+
+**Allocation.** `allocate()` reallocates every undelivered order from scratch
+and returns a new plan with a unique id (`p1`, `p2`, …).  Each reservation is
+all-or-nothing and whole-album: stock the order cannot fully cover is never
+half-reserved.  It maximises the number of orders holding a complete
+reservation; ties are broken by walking orders in acceptance order, then by
+version preference (earlier acceptable version wins), with a pending order
+sorting after all candidate versions.  Only unsent, unquarantined items are
+used; an item already shipped by any order is never counted; an index or
+composite whose source tiles are withdrawn cannot be allocated (a withdrawn
+tile likewise).  An order that has shipped is locked to the version it
+shipped and never changes version.
+
+**Plan invalidation.** Any new batch or order, quarantine, or withdrawal
+touching a page that has batches invalidates the current plan at once — it can
+no longer be used for outbound.  The undelivered remainders stay as order
+remainders waiting for the next `allocate()`; prior reservations never block
+the fresh plan.  Successful outbound only reduces that order's reservation and
+never affects other orders.
+
+**Outbound.** `ship(plan_id, order_id, copies, batch_quantities, request_id)`
+requires the current valid plan, the order's id and the albums count, and
+actual batch ids + quantities.  It never exceeds the order's reserved album
+count, may draw one page from several batches, must deliver whole albums
+(one item of every required page per album), and checks every batch is
+actually available.  The receipt records order, version, albums and batches;
+the undelivered remainder stays under allocation control.  Replaying the
+same request id with identical content returns the original receipt; reusing
+it with different content raises `errors.IdempotencyConflict`.
+
+**History.** `shipment_history(order_id=..., batch_id=...)` returns recorded
+deliveries even after the map is withdrawn or the batch quarantined: those
+receipts are delivery evidence, never counted as available stock.
+
+**Serialisation.** Every operation holds the service lock for its full
+duration, and the publisher calls back into the service *outside* its own
+lock, so allocation, outbound, quarantine, order entry and withdrawal each
+appear as one complete execution order — no duplicate reservation and no
+over-shipment.
+
+The facade `tilesvc/fulfillment_api.py` exposes the same operations as plain
+dicts, e.g.:
+
+```python
+from tilesvc.fulfillment_api import FulfillmentAPI
+api = FulfillmentAPI(pub, clock)
+api.register_batch("b-city", 1, "tile:0/0/0", 50)
+api.register_batch("b-forest", 1, "tile:0/1/0", 50)
+api.place_order("order-7", [1], ["tile:0/0/0", "tile:0/1/0"], 10)
+plan = api.allocate()
+api.ship(plan["plan_id"], "order-7", 10,
+         {"b-city": 10, "b-forest": 10}, "req-7")
+api.shipment_history(order_id="order-7")
+```
+
 ## Example
 
 ```python
@@ -119,4 +203,6 @@ pub.complete_retraction(retraction_id=ret.retraction_id).complete  # now certifi
 ```
 
 Tests: `tests/test_publishing.py`, `tests/test_retraction.py`,
-`tests/test_acceptance.py` (the 甲乙 scenario end to end).
+`tests/test_acceptance.py` (the 甲乙 scenario end to end), and
+`tests/test_fulfillment.py` (batch / order / allocation / outbound / history
+scenarios above).
