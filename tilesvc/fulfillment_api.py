@@ -31,6 +31,25 @@ Example
     api.register_price_table(0, "printer-A", [(10, 100), (None, 80)])
     bill = api.open_bill(0)                     # None when nothing differs
     api.confirm_bill(bill["bill_id"])           # signs only the listed lines
+
+    # tracked outbound + physical handover ledger (实物交接台账)
+    receipt = api.ship_tracked(
+        plan["plan_id"], "order-7", 10, {"b-city": 10, "b-forest": 10},
+        sources=[
+            {"page": "tile:0/0/0", "batch_id": "b-city", "first": 1, "last": 10},
+            {"page": "tile:0/1/0", "batch_id": "b-forest", "first": 1, "last": 10},
+        ],
+        first_holder="warehouse-east",
+        request_id="req-8",
+    )
+    wb = api.create_waybill("warehouse-east", "carrier-1", "store-9",
+                            [{"receipt_id": receipt["receipt_id"],
+                              "first": 1, "last": 10}], "req-9")
+    api.sign_waybill(wb["waybill_id"],
+                     [{"receipt_id": receipt["receipt_id"], "first": 1, "last": 6}],
+                     "req-10")
+    api.waybill(wb["waybill_id"])               # pending / signed ranges
+    api.copies_query(receipt["receipt_id"], 1, 10)  # holder + source per copy
 """
 
 from __future__ import annotations
@@ -121,6 +140,98 @@ class FulfillmentAPI:
 
     def audit_log(self) -> List[dict]:
         return self.service.audit_log()
+
+    # ---- tracked outbound & handover ledger (实物交接台账) -----------------
+    def ship_tracked(
+        self,
+        plan_id: str,
+        order_id: str,
+        copies: int,
+        batch_quantities: Mapping[str, int],
+        sources: Sequence[Mapping[str, object]],
+        first_holder: str,
+        request_id: str,
+    ) -> dict:
+        """Tracked outbound: whole-album rules plus per-copy binding sources.
+
+        ``sources`` is a list of ``{"page", "batch_id", "first", "last"}``
+        closed copy ranges; every required page must cover copies
+        ``1..copies`` exactly once and per-batch totals must match
+        ``batch_quantities``.  The receipt, the stock consumption and the
+        first holder commit atomically.
+        """
+        receipt = self.service.ship_tracked(
+            plan_id,
+            order_id,
+            copies,
+            batch_quantities,
+            sources,
+            first_holder,
+            request_id,
+        )
+        view = self.service.ledger.receipt_view(receipt.receipt_id)
+        return {
+            **receipt.as_dict(),
+            "tracked": True,
+            "first_holder": view["first_holder"],
+            "sources": view["sources"],
+        }
+
+    def receipt_tracking(self, receipt_id: str) -> dict:
+        """First holder and full binding sources of a tracked receipt."""
+        return self.service.ledger.receipt_view(receipt_id)
+
+    def create_waybill(
+        self,
+        sender: str,
+        carrier: str,
+        recipient: str,
+        items: Sequence[Mapping[str, object]],
+        request_id: str,
+    ) -> dict:
+        """Hand copy ranges held by ``sender`` to ``carrier`` for ``recipient``.
+
+        ``items`` is a list of ``{"receipt_id", "first", "last"}`` ranges and
+        may span several outbound receipts.  Only copies actually held by the
+        sender ship; the carrier is responsible until each copy is signed,
+        returned or registered lost.
+        """
+        return self.service.ledger.create_waybill(
+            sender, carrier, recipient, items, request_id
+        )
+
+    def sign_waybill(
+        self, waybill_id: str, items: Sequence[Mapping[str, object]], request_id: str
+    ) -> dict:
+        """Recipient signs for still-pending copies of the waybill."""
+        return self.service.ledger.sign(waybill_id, items, request_id)
+
+    def return_waybill(
+        self, waybill_id: str, items: Sequence[Mapping[str, object]], request_id: str
+    ) -> dict:
+        """Carrier returns still-pending copies to the sender."""
+        return self.service.ledger.return_to_sender(waybill_id, items, request_id)
+
+    def lose_waybill(
+        self, waybill_id: str, items: Sequence[Mapping[str, object]], request_id: str
+    ) -> dict:
+        """Carrier registers still-pending copies as lost (no holder left)."""
+        return self.service.ledger.register_loss(waybill_id, items, request_id)
+
+    def waybill(self, waybill_id: str) -> dict:
+        """Manifest of the waybill split into pending/signed/returned/lost."""
+        return self.service.ledger.waybill_view(waybill_id)
+
+    def copies_query(self, receipt_id: str, first: int, last: int) -> dict:
+        """Per-copy origin and current responsibility over a copy range."""
+        return self.service.ledger.copies_query(receipt_id, first, last)
+
+    def handover_audit_log(self) -> List[dict]:
+        return self.service.ledger.audit_log()
+
+    def handover_request_result(self, request_id: str) -> Optional[dict]:
+        """First successful ledger result recorded for a request id."""
+        return self.service.ledger.request_result(request_id)
 
     # ---- printer reconciliation (印厂对账) --------------------------------
     def register_factory(

@@ -192,6 +192,45 @@ class VersionLocked(FulfillmentError):
     """An order that has already shipped copies may not change version."""
 
 
+# ---------------------------------------------------- physical handover ledger
+class HandoverError(FulfillmentError):
+    """Base class for the physical handover ledger (实物交接台账) errors."""
+
+
+class InvalidCopyRange(HandoverError):
+    """A copy-number interval is malformed or outside the receipt's copies."""
+
+
+class InvalidSource(HandoverError):
+    """Binding sources do not exactly cover the shipped copies, name a batch
+    that does not print that page, or total differently than declared."""
+
+
+class UntrackedReceipt(HandoverError):
+    """The receipt has no copy-level handover records.
+
+    Raised for receipts produced by the plain (untracked) outbound path and
+    for unknown receipt ids: copy numbers and per-copy sources cannot be
+    fabricated from totals after the fact.
+    """
+
+
+class UnknownWaybill(HandoverError):
+    """No waybill (运单) with that id exists."""
+
+
+class InvalidWaybill(HandoverError):
+    """A waybill request is malformed (parties, items, overlapping ranges)."""
+
+
+class HandoverConflict(HandoverError):
+    """The copies are not in the state this handover step requires.
+
+    E.g. a sender shipping copies it does not currently hold, or a waybill
+    trying to process copies that are no longer pending on it.
+    """
+
+
 # ------------------------------------------------------ printer reconciliation
 class ReconciliationError(FulfillmentError):
     """Base class for printer reconciliation / billing errors."""

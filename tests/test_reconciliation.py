@@ -748,7 +748,11 @@ class ConcurrencyTests(ReconciliationCase):
         try:
             time.sleep(0.002)
             self.rec.confirm_bill("bill1")
-            time.sleep(0.002)
+            # Wait (bounded) until the reader has observed the confirmation;
+            # a fixed short sleep is scheduler-dependent and flaky.
+            deadline = time.time() + 5.0
+            while "confirmed" not in observed and time.time() < deadline:
+                time.sleep(0.001)
         finally:
             stop.set()
             reader_thread.join()

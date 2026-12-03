@@ -23,6 +23,15 @@ live withdrawal view.  It models, entirely locally (no printer hardware):
   order, version, album count and the actual batches / quantities used;
   history stays queryable even after the map is withdrawn or the batch is
   quarantined, while those items are never counted as available stock.
+* **tracked outbound** - :meth:`FulfillmentService.ship_tracked` follows the
+  same order / reservation / whole-album rules but additionally records the
+  actual binding source of every copy (page, print batch, closed copy-number
+  interval) and the first physical holder.  Copies of the receipt are
+  numbered ``1..copies`` and feed the physical handover ledger
+  (:mod:`tilesvc.handover`, exposed as ``service.ledger``): waybills,
+  partial signing / returns / loss registration, and per-copy queries.
+  Receipts from the plain :meth:`ship` stay queryable as before but carry no
+  copy-level records, and none can be reconstructed from totals afterwards.
 
 Concurrency
 -----------
@@ -48,9 +57,11 @@ from .errors import (
     DuplicateId,
     IdempotencyConflict,
     InvalidBatch,
+    InvalidCopyRange,
     InvalidOrder,
     InvalidPage,
     InvalidShipment,
+    InvalidSource,
     OrderLimitExceeded,
     PlanInvalid,
     PlanRequired,
@@ -60,6 +71,7 @@ from .errors import (
     UnknownVersion,
     VersionLocked,
 )
+from .handover import HandoverLedger, SourceEntry
 from .model import MapVersion
 from .publisher import Publisher
 
@@ -338,6 +350,10 @@ class FulfillmentService:
         self._receipts: Dict[str, OutboundReceipt] = {}
         # request id -> (fingerprint, receipt)
         self._request_fingerprints: Dict[str, tuple] = {}
+        # Physical handover ledger (实物交接台账): copy-level holders, binding
+        # sources and waybills for tracked outbound receipts.  Lock order:
+        # stock_lock -> service lock -> ledger lock.
+        self.ledger = HandoverLedger(self.clock)
         self._audit: List[dict] = []
         self._install_retraction_hook()
 
@@ -939,169 +955,378 @@ class FulfillmentService:
         (printed, not shipped, not quarantined, page not withdrawn).
         """
         with self._stock_guard():
-            try:
-                rid = _nonempty_id(request_id, "request_id")
-            except ValueError as exc:
-                raise InvalidShipment(str(exc)) from None
-            try:
-                plan_id = _nonempty_id(plan_id, "plan_id")
-                order_id = _nonempty_id(order_id, "order_id")
-            except ValueError as exc:
-                raise InvalidShipment(str(exc)) from None
-            if isinstance(copies, bool) or not isinstance(copies, int) or copies <= 0:
-                raise InvalidShipment(
-                    f"copies must be a positive integer, got {copies!r}"
-                )
-            if not isinstance(batch_quantities, Mapping) or not batch_quantities:
-                raise InvalidShipment(
-                    "batch_quantities must be a non-empty mapping of batch -> quantity"
-                )
-            normalized: Dict[str, int] = {}
-            for batch_id, qty in batch_quantities.items():
-                try:
-                    bid = _nonempty_id(batch_id, "batch_id")
-                    n = _positive_int(qty, "quantity")
-                except ValueError as exc:
-                    raise InvalidShipment(str(exc)) from None
-                normalized[bid] = n
-
+            rid, plan_id, order_id, copies, normalized = self._check_ship_inputs(
+                plan_id, order_id, copies, batch_quantities, request_id
+            )
             # Content identity for idempotency: order, album count, batches
             # and quantities.  The plan id is deliberately excluded so a retry
             # that lands after the plan was superseded still returns the
             # original receipt instead of double-shipping.
+            fingerprint = ("ship", order_id, copies, tuple(sorted(normalized.items())))
+            receipt = self._idempotent_replay(rid, fingerprint)
+            if receipt is not None:
+                return receipt
+            order, alloc, version_id = self._ship_validate(
+                plan_id, order_id, copies, normalized
+            )
+            receipt = self._ship_apply(
+                order, alloc, version_id, copies, normalized, rid, plan_id
+            )
+            self._request_fingerprints[rid] = (fingerprint, receipt)
+            return receipt
+
+    def ship_tracked(
+        self,
+        plan_id: str,
+        order_id: str,
+        copies: int,
+        batch_quantities: Mapping[str, int],
+        sources,
+        first_holder: str,
+        request_id: str,
+    ) -> OutboundReceipt:
+        """Record a *tracked* outbound delivery (可追踪出库).
+
+        Same order / reservation / whole-album rules as :meth:`ship`, plus:
+
+        * ``first_holder`` - the party physically receiving the albums; every
+          copy starts the handover ledger as held by it;
+        * ``sources`` - the actual binding origin, a list of
+          ``{"page", "batch_id", "first", "last"}`` closed copy ranges.  Every
+          required page must cover copies ``1..copies`` exactly once, each
+          batch must print the page it is cited for, and the per-batch source
+          totals must equal the declared ``batch_quantities``.
+
+        Material usage, stock consumption, the outbound receipt and the first
+        holder all commit in one atomic step; copies of the receipt are
+        numbered ``1..copies`` and immediately queryable in the ledger.
+        """
+        with self._stock_guard():
+            rid, plan_id, order_id, copies, normalized = self._check_ship_inputs(
+                plan_id, order_id, copies, batch_quantities, request_id
+            )
+            try:
+                holder = _nonempty_id(first_holder, "first_holder")
+            except ValueError as exc:
+                raise InvalidShipment(str(exc)) from None
+            norm_sources = self._normalize_sources(sources, copies)
             fingerprint = (
+                "ship_tracked",
                 order_id,
                 copies,
                 tuple(sorted(normalized.items())),
+                holder,
+                norm_sources,
             )
-            previous = self._request_fingerprints.get(rid)
-            if previous is not None:
-                prior_fingerprint, receipt = previous
-                if prior_fingerprint == fingerprint:
-                    return receipt
-                raise IdempotencyConflict(
-                    f"outbound request {rid!r} was already used with different content"
-                )
-
-            if self._active_plan is None:
-                raise PlanInvalid("there is no active allocation plan; allocate first")
-            if self._active_plan.plan_id != plan_id:
-                raise PlanInvalid(
-                    f"plan {plan_id!r} is not the current valid plan "
-                    f"({self._active_plan.plan_id!r})"
-                )
-            plan = self._active_plan
-            order = self.order(order_id)
-            alloc = plan.allocation_for(order_id)
-            if (
-                alloc is not None
-                and order.shipped_copies > 0
-                and alloc.version_id != order.locked_version
-            ):
-                raise VersionLocked(
-                    f"order {order_id!r} already shipped on version "
-                    f"{order.locked_version} and may not switch to "
-                    f"{alloc.version_id}"
-                )
-            if alloc is None or alloc.copies <= 0:
-                raise ReservationExceeded(
-                    f"order {order_id!r} holds no reservation in plan {plan_id!r}"
-                )
-            if copies > alloc.copies:
-                raise ReservationExceeded(
-                    f"order {order_id!r} has {alloc.copies} reserved album(s), "
-                    f"cannot ship {copies}"
-                )
-            if order.remaining <= 0:
-                raise ReservationExceeded(f"order {order_id!r} is fully delivered")
-
-            version_id = alloc.version_id
-            if not self._version_browseable_for_stock(version_id):
-                raise BatchNotAvailable(f"version {version_id} is withdrawn")
-
-            # Validate batch ownership / page and check per-page completeness.
-            per_page: Dict[str, int] = {}
-            for batch_id, qty in normalized.items():
-                batch = self.batch(batch_id)
-                if batch.version_id != version_id:
-                    raise InvalidShipment(
-                        f"batch {batch_id!r} prints version {batch.version_id}, "
-                        f"but order {order_id!r} is reserved on version {version_id}"
-                    )
-                if batch.page not in order.pages:
-                    raise InvalidShipment(
-                        f"batch {batch_id!r} prints page {batch.page!r}, which is "
-                        f"not required by order {order_id!r}"
-                    )
-                if not self._page_usable(batch.version_id, batch.page):
-                    raise BatchNotAvailable(
-                        f"batch {batch_id!r} prints withdrawn page {batch.page!r}"
-                    )
-                per_page[batch.page] = per_page.get(batch.page, 0) + qty
-            for page in order.pages:
-                if per_page.get(page, 0) != copies:
-                    raise InvalidShipment(
-                        f"delivery is not whole albums: page {page!r} has "
-                        f"{per_page.get(page, 0)} item(s) for {copies} album(s)"
-                    )
-
-            own = alloc.batch_quantities()
-            for batch_id, qty in normalized.items():
-                free = self._free_physical(
-                    batch_id, reserved_own=own.get(batch_id, 0)
-                )
-                if qty > free:
-                    raise BatchNotAvailable(
-                        f"batch {batch_id!r} has only {free} item(s) available "
-                        f"for this order, cannot ship {qty}"
-                    )
-
-            # Commit atomically: consume stock, release equal reserved items,
-            # and record the receipt.
-            lines = tuple(
-                ShipmentLine(batch_id=bid, page=self._batches[bid].page, quantity=qty)
-                for bid, qty in sorted(normalized.items())
+            receipt = self._idempotent_replay(rid, fingerprint)
+            if receipt is not None:
+                return receipt
+            order, alloc, version_id = self._ship_validate(
+                plan_id, order_id, copies, normalized
             )
-            for line in lines:
-                self._shipped_by_batch[line.batch_id] = (
-                    self._shipped_by_batch.get(line.batch_id, 0) + line.quantity
-                )
-                order.shipped_by_batch[line.batch_id] = (
-                    order.shipped_by_batch.get(line.batch_id, 0) + line.quantity
-                )
-            # `copies` counts albums, not items: each delivered album also
-            # consumes one reserved item of every required page.
-            order.shipped_copies += copies
-            order.shipped_by_version[version_id] = order.shipped_copies
-            alloc.release(copies)
-
-            self._receipt_seq += 1
-            receipt = OutboundReceipt(
-                receipt_id=f"s{self._receipt_seq}",
-                request_id=rid,
-                order_id=order_id,
-                plan_id=plan_id,
-                version_id=version_id,
-                copies=copies,
-                lines=lines,
-                shipped_at=self.clock.now(),
+            checked_sources = self._check_sources(
+                norm_sources, order, version_id, copies, normalized
             )
-            self._receipts[receipt.receipt_id] = receipt
-            self._request_fingerprints[rid] = (fingerprint, receipt)
-            order.receipts.append(receipt.receipt_id)
-            self._record(
-                "shipped",
+            receipt = self._ship_apply(
+                order, alloc, version_id, copies, normalized, rid, plan_id,
+                tracked=True,
+            )
+            self.ledger.register_outbound(
                 receipt_id=receipt.receipt_id,
-                request_id=rid,
-                order_id=order_id,
-                plan_id=plan_id,
-                version_id=version_id,
-                copies=copies,
-                batches={
-                    line.batch_id: line.quantity for line in lines
-                },
+                order_id=receipt.order_id,
+                plan_id=receipt.plan_id,
+                version_id=receipt.version_id,
+                copies=receipt.copies,
+                shipped_at=receipt.shipped_at,
+                sources=checked_sources,
+                first_holder=holder,
             )
+            self._request_fingerprints[rid] = (fingerprint, receipt)
             return receipt
+
+    def _idempotent_replay(self, rid: str, fingerprint: tuple):
+        """The stored receipt for an identical retry; conflict on reuse."""
+        previous = self._request_fingerprints.get(rid)
+        if previous is None:
+            return None
+        prior_fingerprint, receipt = previous
+        if prior_fingerprint == fingerprint:
+            return receipt
+        raise IdempotencyConflict(
+            f"outbound request {rid!r} was already used with different content"
+        )
+
+    def _check_ship_inputs(
+        self, plan_id, order_id, copies, batch_quantities, request_id
+    ):
+        """Syntactic validation shared by plain and tracked outbound."""
+        try:
+            rid = _nonempty_id(request_id, "request_id")
+        except ValueError as exc:
+            raise InvalidShipment(str(exc)) from None
+        try:
+            plan_id = _nonempty_id(plan_id, "plan_id")
+            order_id = _nonempty_id(order_id, "order_id")
+        except ValueError as exc:
+            raise InvalidShipment(str(exc)) from None
+        if isinstance(copies, bool) or not isinstance(copies, int) or copies <= 0:
+            raise InvalidShipment(
+                f"copies must be a positive integer, got {copies!r}"
+            )
+        if not isinstance(batch_quantities, Mapping) or not batch_quantities:
+            raise InvalidShipment(
+                "batch_quantities must be a non-empty mapping of batch -> quantity"
+            )
+        normalized: Dict[str, int] = {}
+        for batch_id, qty in batch_quantities.items():
+            try:
+                bid = _nonempty_id(batch_id, "batch_id")
+                n = _positive_int(qty, "quantity")
+            except ValueError as exc:
+                raise InvalidShipment(str(exc)) from None
+            normalized[bid] = n
+        return rid, plan_id, order_id, copies, normalized
+
+    def _ship_validate(
+        self, plan_id: str, order_id: str, copies: int, normalized: Dict[str, int]
+    ):
+        """Every pre-commit check of an outbound request; no mutation."""
+        if self._active_plan is None:
+            raise PlanInvalid("there is no active allocation plan; allocate first")
+        if self._active_plan.plan_id != plan_id:
+            raise PlanInvalid(
+                f"plan {plan_id!r} is not the current valid plan "
+                f"({self._active_plan.plan_id!r})"
+            )
+        plan = self._active_plan
+        order = self.order(order_id)
+        alloc = plan.allocation_for(order_id)
+        if (
+            alloc is not None
+            and order.shipped_copies > 0
+            and alloc.version_id != order.locked_version
+        ):
+            raise VersionLocked(
+                f"order {order_id!r} already shipped on version "
+                f"{order.locked_version} and may not switch to "
+                f"{alloc.version_id}"
+            )
+        if alloc is None or alloc.copies <= 0:
+            raise ReservationExceeded(
+                f"order {order_id!r} holds no reservation in plan {plan_id!r}"
+            )
+        if copies > alloc.copies:
+            raise ReservationExceeded(
+                f"order {order_id!r} has {alloc.copies} reserved album(s), "
+                f"cannot ship {copies}"
+            )
+        if order.remaining <= 0:
+            raise ReservationExceeded(f"order {order_id!r} is fully delivered")
+
+        version_id = alloc.version_id
+        if not self._version_browseable_for_stock(version_id):
+            raise BatchNotAvailable(f"version {version_id} is withdrawn")
+
+        # Validate batch ownership / page and check per-page completeness.
+        per_page: Dict[str, int] = {}
+        for batch_id, qty in normalized.items():
+            batch = self.batch(batch_id)
+            if batch.version_id != version_id:
+                raise InvalidShipment(
+                    f"batch {batch_id!r} prints version {batch.version_id}, "
+                    f"but order {order_id!r} is reserved on version {version_id}"
+                )
+            if batch.page not in order.pages:
+                raise InvalidShipment(
+                    f"batch {batch_id!r} prints page {batch.page!r}, which is "
+                    f"not required by order {order_id!r}"
+                )
+            if not self._page_usable(batch.version_id, batch.page):
+                raise BatchNotAvailable(
+                    f"batch {batch_id!r} prints withdrawn page {batch.page!r}"
+                )
+            per_page[batch.page] = per_page.get(batch.page, 0) + qty
+        for page in order.pages:
+            if per_page.get(page, 0) != copies:
+                raise InvalidShipment(
+                    f"delivery is not whole albums: page {page!r} has "
+                    f"{per_page.get(page, 0)} item(s) for {copies} album(s)"
+                )
+
+        own = alloc.batch_quantities()
+        for batch_id, qty in normalized.items():
+            free = self._free_physical(
+                batch_id, reserved_own=own.get(batch_id, 0)
+            )
+            if qty > free:
+                raise BatchNotAvailable(
+                    f"batch {batch_id!r} has only {free} item(s) available "
+                    f"for this order, cannot ship {qty}"
+                )
+        return order, alloc, version_id
+
+    def _ship_apply(
+        self,
+        order: Order,
+        alloc: OrderAllocation,
+        version_id: int,
+        copies: int,
+        normalized: Dict[str, int],
+        rid: str,
+        plan_id: str,
+        tracked: bool = False,
+    ) -> OutboundReceipt:
+        """Commit an outbound delivery: stock, reservation, receipt, audit."""
+        order_id = order.order_id
+        lines = tuple(
+            ShipmentLine(batch_id=bid, page=self._batches[bid].page, quantity=qty)
+            for bid, qty in sorted(normalized.items())
+        )
+        for line in lines:
+            self._shipped_by_batch[line.batch_id] = (
+                self._shipped_by_batch.get(line.batch_id, 0) + line.quantity
+            )
+            order.shipped_by_batch[line.batch_id] = (
+                order.shipped_by_batch.get(line.batch_id, 0) + line.quantity
+            )
+        # `copies` counts albums, not items: each delivered album also
+        # consumes one reserved item of every required page.
+        order.shipped_copies += copies
+        order.shipped_by_version[version_id] = order.shipped_copies
+        alloc.release(copies)
+
+        self._receipt_seq += 1
+        receipt = OutboundReceipt(
+            receipt_id=f"s{self._receipt_seq}",
+            request_id=rid,
+            order_id=order_id,
+            plan_id=plan_id,
+            version_id=version_id,
+            copies=copies,
+            lines=lines,
+            shipped_at=self.clock.now(),
+        )
+        self._receipts[receipt.receipt_id] = receipt
+        order.receipts.append(receipt.receipt_id)
+        self._record(
+            "shipped",
+            receipt_id=receipt.receipt_id,
+            request_id=rid,
+            order_id=order_id,
+            plan_id=plan_id,
+            version_id=version_id,
+            copies=copies,
+            batches={
+                line.batch_id: line.quantity for line in lines
+            },
+            tracked=tracked,
+        )
+        return receipt
+
+    # ---------------------------------------------------- tracked outbound
+    def _normalize_sources(self, sources, copies: int) -> Tuple[SourceEntry, ...]:
+        """Syntactic validation of binding sources; sorted, hashable form."""
+        if isinstance(sources, (str, bytes)) or not isinstance(sources, (list, tuple)):
+            raise InvalidSource("sources must be a list of page/batch/copy ranges")
+        if not sources:
+            raise InvalidSource("a tracked outbound must declare binding sources")
+        normalized: List[SourceEntry] = []
+        for raw in sources:
+            if not isinstance(raw, Mapping):
+                raise InvalidSource(f"source entry must be a mapping, got {raw!r}")
+            page = raw.get("page")
+            if not isinstance(page, str):
+                raise InvalidSource(f"source entry needs a page id, got {page!r}")
+            parse_page(page)  # canonical page id shape
+            batch_id = raw.get("batch_id")
+            try:
+                bid = _nonempty_id(batch_id, "batch_id")
+            except ValueError as exc:
+                raise InvalidSource(str(exc)) from None
+            first, last = raw.get("first"), raw.get("last")
+            for value, what in ((first, "first"), (last, "last")):
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise InvalidCopyRange(
+                        f"source {what} must be an integer copy number, got {value!r}"
+                    )
+            if first < 1 or last < first or last > copies:
+                raise InvalidCopyRange(
+                    f"source range [{first}, {last}] is outside this delivery's "
+                    f"copies 1..{copies}"
+                )
+            normalized.append(
+                SourceEntry(page=page, batch_id=bid, first=first, last=last)
+            )
+        normalized.sort(key=lambda e: (e.page, e.first, e.last, e.batch_id))
+        return tuple(normalized)
+
+    def _check_sources(
+        self,
+        sources: Tuple[SourceEntry, ...],
+        order: Order,
+        version_id: int,
+        copies: int,
+        declared: Dict[str, int],
+    ) -> Tuple[SourceEntry, ...]:
+        """Semantic source checks against the committed delivery.
+
+        Every required page must cover copies ``1..copies`` exactly once,
+        each cited batch must print that page of this version, and per-batch
+        source totals must equal the declared outbound quantities.
+        """
+        by_page: Dict[str, List[SourceEntry]] = {page: [] for page in order.pages}
+        by_batch: Dict[str, int] = {}
+        for entry in sources:
+            if entry.page not in order.pages:
+                raise InvalidSource(
+                    f"page {entry.page!r} is not required by order "
+                    f"{order.order_id!r}"
+                )
+            batch = self.batch(entry.batch_id)
+            if batch.page != entry.page:
+                raise InvalidSource(
+                    f"batch {entry.batch_id!r} prints page {batch.page!r}, "
+                    f"not {entry.page!r}"
+                )
+            if batch.version_id != version_id:
+                raise InvalidSource(
+                    f"batch {entry.batch_id!r} prints version "
+                    f"{batch.version_id}, but this delivery is on version "
+                    f"{version_id}"
+                )
+            by_page[entry.page].append(entry)
+            by_batch[entry.batch_id] = (
+                by_batch.get(entry.batch_id, 0) + entry.last - entry.first + 1
+            )
+        for page in sorted(by_page):
+            entries = sorted(by_page[page], key=lambda e: (e.first, e.last))
+            cursor = 1
+            for entry in entries:
+                if entry.first != cursor:
+                    raise InvalidSource(
+                        f"page {page!r} sources do not cover copies 1..{copies} "
+                        f"exactly once: copy {cursor} is "
+                        f"{'covered twice' if entry.first < cursor else 'missing'}"
+                    )
+                cursor = entry.last + 1
+            if cursor != copies + 1:
+                raise InvalidSource(
+                    f"page {page!r} sources end at copy {cursor - 1}, "
+                    f"but this delivery has {copies} album(s)"
+                )
+        for batch_id, total in sorted(by_batch.items()):
+            if declared.get(batch_id, 0) != total:
+                raise InvalidSource(
+                    f"batch {batch_id!r} sources total {total} item(s), but the "
+                    f"outbound declaration uses {declared.get(batch_id, 0)}"
+                )
+        for batch_id, qty in sorted(declared.items()):
+            if by_batch.get(batch_id, 0) != qty:
+                raise InvalidSource(
+                    f"batch {batch_id!r} declares {qty} item(s) but has no "
+                    f"matching binding sources"
+                )
+        return sources
 
     # -------------------------------------------------------------- history
     def shipment_history(

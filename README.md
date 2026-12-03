@@ -25,11 +25,15 @@ A small, dependency-free Python model of a map-tile service that:
   actually shipped pages, tolerable batch re-attribution and price-table
   corrections after signing, and weekly statements / bills that collect or
   pay back the exact difference.
+* keeps a **physical handover ledger** (实物交接台账) for tracked outbound
+  receipts: per-copy binding sources and holders, waybills handed to
+  carriers, partial signing / returns / loss registration, and interval-based
+  queries that stay cheap at tens of millions of copies.
 
 Everything runs on standard library `unittest` (no pytest/pip required).
 
 ```
-python3 -I -m unittest discover -s tests -t .      # 137 tests
+python3 -I -m unittest discover -s tests -t .      # 182 tests
 ```
 
 ## Layout
@@ -42,7 +46,8 @@ python3 -I -m unittest discover -s tests -t .      # 137 tests
 | `tilesvc/publisher.py` | management: publish, merge editor patches, withdrawals, replica registry, audit log |
 | `tilesvc/replica.py` | local copy: serves pinned sessions, can be paused / detached / vetoed, queues + replays requests |
 | `tilesvc/errors.py` | typed errors (`Retracted`, `IndexContaminated`, `CompletionBlocked`, …) |
-| `tilesvc/fulfillment.py` | paper-album batches, orders, allocation plans, quarantine, outbound receipts and history |
+| `tilesvc/fulfillment.py` | paper-album batches, orders, allocation plans, quarantine, outbound receipts and history; tracked outbound |
+| `tilesvc/handover.py` | physical handover ledger: interval maps, per-copy holders / sources, waybills, idempotent requests |
 | `tilesvc/reconciliation.py` | printer attribution, weekly tiered prices, week statements, bills, corrections, idempotent finance requests |
 | `tilesvc/fulfillment_api.py` | thin dict-based callable facade for operators / other programs |
 
@@ -251,6 +256,84 @@ api.confirm_bill(bill["bill_id"])
 api.billing_lines(0)        # signed lines now show difference_cents == 0
 ```
 
+## Physical handover ledger (实物交接台账)
+
+`tilesvc/handover.py` tracks every shipped album copy (册) once it leaves the
+warehouse: how it was bound, and who is physically responsible for it right
+now — a holder, a carrier with a waybill, or the carrier that registered the
+loss.  It lives on the fulfilment service as `service.ledger` and is exposed
+through the same facade.
+
+**Tracked outbound.**  `api.ship_tracked(plan_id, order_id, copies,
+batch_quantities, sources, first_holder, request_id)` reuses the existing
+order / reservation / whole-album rules and additionally records the actual
+binding sources: a list of `{"page", "batch_id", "first", "last"}` closed
+copy ranges.  Copies of the receipt are numbered `1..copies`; `(receipt_id,
+copy_no)` identifies one album.  Every required page must cover all copies
+exactly once, each batch must print the page it is cited for, and per-batch
+source totals must equal the declared quantities.  Material usage, stock
+consumption, the outbound receipt and the first holder commit in one atomic
+step.  The plain `ship` path still works; its receipts stay queryable but
+have no copy-level records, and none can be fabricated from totals
+(`errors.UntrackedReceipt`).  Printer reconciliation keeps billing the
+original outbound usage of both paths.
+
+**Waybills.**  A holder ships copy ranges — possibly from several receipts —
+via `api.create_waybill(sender, carrier, recipient, items, request_id)`.
+Only copies the sender actually holds may ship; afterwards the carrier is
+responsible until each copy has a disposition.  Processing is per waybill
+and may happen in batches:
+
+* `api.sign_waybill(w, items, rid)` — the recipient signs for still-pending
+  copies and immediately holds them (and may forward them on a new waybill,
+  even before the rest of this waybill is settled);
+* `api.return_waybill(w, items, rid)` — the carrier hands still-pending
+  copies back to the sender, who may ship them again;
+* `api.lose_waybill(w, items, rid)` — the carrier registers still-pending
+  copies as lost; they have no usable holder any more, and the ledger keeps
+  the carrier who bore the loss.
+
+A waybill can never touch copies already processed on it — even if they
+later return to the original sender — and copies never processed stay the
+original carrier's responsibility.  Withdrawals (撤图) and quarantine never
+rewrite the handover facts of copies already out of the warehouse.
+
+**Queries.**  `api.waybill(w)` lists the original manifest merged into
+pending / signed / returned / lost ranges.  `api.copies_query(receipt_id,
+first, last)` returns the original outbound, every page's print batch, and
+the current holder — or the responsible in-transit waybill + carrier, or the
+waybill that registered the loss.  Adjacent copies with equal state and
+source are merged into one range.
+
+**Intervals, not copies.**  One binding or handover routinely covers tens of
+millions of copies.  Inputs and outputs are closed ranges; storage and
+processing follow the number of intervals submitted and formed, never the
+copy count inside an interval (see `service.ledger.stats()`).
+
+**Idempotency and atomicity.**  Every write takes a business request id: an
+identical replay returns the first successful result, reusing the id with
+different content raises `errors.IdempotencyConflict`.  One invalid range
+rejects a whole multi-range request.  All operations are serialised (stock
+guard for outbound, the ledger lock for waybills), so a query never observes
+a copy on two waybills or in an unowned intermediate state.
+
+```python
+receipt = api.ship_tracked(
+    plan["plan_id"], "order-7", 10, {"b-city": 10, "b-forest": 10},
+    sources=[
+        {"page": "tile:0/0/0", "batch_id": "b-city", "first": 1, "last": 10},
+        {"page": "tile:0/1/0", "batch_id": "b-forest", "first": 1, "last": 10},
+    ],
+    first_holder="warehouse-east", request_id="req-8")
+wb = api.create_waybill("warehouse-east", "carrier-1", "store-9",
+                        [{"receipt_id": receipt["receipt_id"], "first": 1, "last": 10}],
+                        "req-9")
+api.sign_waybill(wb["waybill_id"],
+                 [{"receipt_id": receipt["receipt_id"], "first": 1, "last": 6}], "req-10")
+api.waybill(wb["waybill_id"])              # signed 1..6, pending 7..10
+api.copies_query(receipt["receipt_id"], 1, 10)   # holder + source per copy range
+```
+
 ## Example
 
 ```python
@@ -276,5 +359,7 @@ pub.complete_retraction(retraction_id=ret.retraction_id).complete  # now certifi
 Tests: `tests/test_publishing.py`, `tests/test_retraction.py`,
 `tests/test_acceptance.py` (the 甲乙 scenario end to end),
 `tests/test_fulfillment.py` (batch / order / allocation / outbound / history
-scenarios above), and `tests/test_reconciliation.py` (weeks, tiered pricing,
-corrections, statements, bills, idempotency and concurrency).
+scenarios above), `tests/test_reconciliation.py` (weeks, tiered pricing,
+corrections, statements, bills, idempotency and concurrency), and
+`tests/test_handover.py` (tracked outbound, waybills, per-copy queries,
+interval scaling, handover concurrency).

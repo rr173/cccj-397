@@ -13,6 +13,7 @@ from .fulfillment import (
     parse_page,
 )
 from .fulfillment_api import FulfillmentAPI
+from .handover import HandoverLedger, IntervalMap, SourceEntry
 from .reconciliation import ReconciliationService, WEEK_SECONDS, week_of
 from .model import DerivedImage, IndexSnapshot, MapVersion, Tile, build_composite, build_index
 from .publisher import Publisher
@@ -32,6 +33,9 @@ __all__ = [
     "build_composite",
     "FulfillmentService",
     "FulfillmentAPI",
+    "HandoverLedger",
+    "IntervalMap",
+    "SourceEntry",
     "ReconciliationService",
     "WEEK_SECONDS",
     "week_of",
