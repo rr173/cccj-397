@@ -20,12 +20,16 @@ A small, dependency-free Python model of a map-tile service that:
 * accepts **paper-album printing orders** and provides **server-side allocation
   and outbound fulfilment** (印刷批次, 配货, 出库回执) that reuses the live
   withdrawal view: an album is only allocated/shipped from pages whose tile
-  (and, for indexes/composites, whose source tiles) is still live.
+  (and, for indexes/composites, whose source tiles) is still live;
+* supports **printer reconciliation** (印厂对账): weekly tiered billing of
+  actually shipped pages, tolerable batch re-attribution and price-table
+  corrections after signing, and weekly statements / bills that collect or
+  pay back the exact difference.
 
 Everything runs on standard library `unittest` (no pytest/pip required).
 
 ```
-python3 -I -m unittest discover -s tests -t .      # 94 tests
+python3 -I -m unittest discover -s tests -t .      # 137 tests
 ```
 
 ## Layout
@@ -39,6 +43,7 @@ python3 -I -m unittest discover -s tests -t .      # 94 tests
 | `tilesvc/replica.py` | local copy: serves pinned sessions, can be paused / detached / vetoed, queues + replays requests |
 | `tilesvc/errors.py` | typed errors (`Retracted`, `IndexContaminated`, `CompletionBlocked`, …) |
 | `tilesvc/fulfillment.py` | paper-album batches, orders, allocation plans, quarantine, outbound receipts and history |
+| `tilesvc/reconciliation.py` | printer attribution, weekly tiered prices, week statements, bills, corrections, idempotent finance requests |
 | `tilesvc/fulfillment_api.py` | thin dict-based callable facade for operators / other programs |
 
 ## Guarantees and where they are implemented
@@ -180,6 +185,72 @@ api.ship(plan["plan_id"], "order-7", 10,
 api.shipment_history(order_id="order-7")
 ```
 
+## Printer reconciliation and tiered billing (印厂对账)
+
+`tilesvc/reconciliation.py` bills **the printed pages actually used for
+outbound**.  It sits on top of the fulfilment service and never invents stock
+or deliveries: only committed outbound receipts count.  Reserved and
+quarantined items never incur a fee, and a later map withdrawal does not
+remove usage that already happened.
+
+**Weeks.**  Derived from the same simulated clock: consecutive `604800`-second
+(7-day) blocks starting at second 0.  `week_of(shipped_at)` (or
+`api.week_of()`) decides the week of every receipt; usage never carries across
+weeks.
+
+**Factories and price tables.**  `register_factory(batch_id, factory)` assigns
+an existing print batch to a printer.  `register_price_table(week, factory,
+tiers)` registers that printer's table for one week.  A table covers every page
+type and is a list of `(cumulative_quantity, unit_cents)` where the last tier
+has no upper bound, e.g. `[(1000, 90), (5000, 75), (None, 60)]` means pages
+1–1000 at 90¢, 1001–5000 at 75¢, then 60¢.  Both registrations are
+**corrections**: re-registering moves or re-prices.  Re-assigning a batch
+re-prices all its outbound lines in every week; correcting a table recomputes
+that week and may move other lines into a different tier.
+
+**Pricing order.**  Within one printer-week usage is ordered by actual delivery
+time, then by batch id ascending inside a receipt; a line crossing a tier
+boundary is charged per tier on the pages actually in each tier.
+
+**Statements.**  `statement(week)` lists every printer with a change, and for
+every actual outbound line its current amount, already-signed amount and the
+difference still due, even when a printer's net is zero but a line still needs
+settling.  If any outbound line of the week lacks a printer or a table, the
+statement reports exactly those receipt lines in `missing`, sets
+`can_open_bill` false, and `open_bill` raises `MissingConfiguration` until
+configured.
+
+**Bills.**  A week has **at most one pending bill**.  `open_bill(week)` lists
+only the lines with a difference and records their exact amounts and origin;
+it returns `None` when nothing differs.  While pending, the bill's content is
+**fixed**: later shipments and corrections do not rewrite it.  Finance
+`confirm_bill(bill_id)` signs exactly the listed differences (nothing more), or
+`void_bill(bill_id)` records nothing and keeps the bill queryable.  Queries and
+later bills show only the still-unsigned difference; amounts may be negative.
+
+**Printers after a correction.**  If a batch moves from printer A to B, A's
+already-signed charge is reversed on A (amount 0, negative difference) and B
+records the corrected charge; lines that remain with A are re-priced, and both
+printers stay listed if they still have any line to settle.
+
+**Request ids and concurrency.**  Every finance operation accepts an optional
+business `request_id`; an identical replay returns the first result, a reused
+id with different content raises `IdempotencyConflict`.  `request_result(id)`
+finds the first result without resending.  One service lock serialises
+registration, bills and confirmation; a query never observes a partly-signed
+bill and a replay never signs twice.
+
+The facade exposes it as plain dicts:
+
+```python
+api.register_factory("b-city", "printer-A")
+api.register_price_table(0, "printer-A", [(4, 100), (None, 80)])
+api.statement(0)            # per factory: lines with amount / signed / difference
+bill = api.open_bill(0)     # None if nothing differs
+api.confirm_bill(bill["bill_id"])
+api.billing_lines(0)        # signed lines now show difference_cents == 0
+```
+
 ## Example
 
 ```python
@@ -203,6 +274,7 @@ pub.complete_retraction(retraction_id=ret.retraction_id).complete  # now certifi
 ```
 
 Tests: `tests/test_publishing.py`, `tests/test_retraction.py`,
-`tests/test_acceptance.py` (the 甲乙 scenario end to end), and
+`tests/test_acceptance.py` (the 甲乙 scenario end to end),
 `tests/test_fulfillment.py` (batch / order / allocation / outbound / history
-scenarios above).
+scenarios above), and `tests/test_reconciliation.py` (weeks, tiered pricing,
+corrections, statements, bills, idempotency and concurrency).

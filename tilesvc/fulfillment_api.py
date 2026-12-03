@@ -24,6 +24,13 @@ Example
     plan = api.allocate()                       # {'plan_id': 'p1', 'orders': [...]}
     receipt = api.ship(plan["plan_id"], "order-7", 10,
                        {"b-city": 10, "b-forest": 10}, "req-7")
+
+    # printer reconciliation (印厂对账)
+    api.register_factory("b-city", "printer-A")
+    api.register_factory("b-forest", "printer-A")
+    api.register_price_table(0, "printer-A", [(10, 100), (None, 80)])
+    bill = api.open_bill(0)                     # None when nothing differs
+    api.confirm_bill(bill["bill_id"])           # signs only the listed lines
 """
 
 from __future__ import annotations
@@ -32,11 +39,13 @@ from typing import Iterable, List, Mapping, Optional, Sequence
 
 from .fulfillment import FulfillmentService
 from .publisher import Publisher
+from .reconciliation import ReconciliationService, week_of
 
 
 class FulfillmentAPI:
     def __init__(self, publisher: Publisher, clock=None) -> None:
         self.service = FulfillmentService(publisher, clock)
+        self.reconciliation = ReconciliationService(self.service)
 
     # ---- printing ---------------------------------------------------------
     def register_batch(
@@ -112,3 +121,64 @@ class FulfillmentAPI:
 
     def audit_log(self) -> List[dict]:
         return self.service.audit_log()
+
+    # ---- printer reconciliation (印厂对账) --------------------------------
+    def register_factory(
+        self, batch_id: str, factory: str, request_id: Optional[str] = None
+    ) -> dict:
+        return self.reconciliation.register_factory(batch_id, factory, request_id)
+
+    def register_price_table(
+        self,
+        week: int,
+        factory: str,
+        tiers: Sequence[Sequence[int]],
+        request_id: Optional[str] = None,
+    ) -> dict:
+        return self.reconciliation.register_price_table(
+            week, factory, tiers, request_id
+        )
+
+    def factory_for(self, batch_id: str) -> Optional[str]:
+        return self.reconciliation.factory_for(batch_id)
+
+    def week_of(self, t: Optional[float] = None) -> int:
+        """Billing week for ``t`` (default: current simulated time)."""
+        return week_of(self.service.clock.now() if t is None else t)
+
+    def statement(self, week: int) -> dict:
+        return self.reconciliation.statement(week)
+
+    def missing_configuration(self, week: int) -> List[dict]:
+        return self.reconciliation.missing_configuration(week)
+
+    def billing_lines(self, week: int) -> List[dict]:
+        return self.reconciliation.lines(week)
+
+    def open_bill(self, week: int, request_id: Optional[str] = None) -> Optional[dict]:
+        bill = self.reconciliation.open_bill(week, request_id)
+        return bill.as_dict() if bill is not None else None
+
+    def pending_bill(self, week: int) -> Optional[dict]:
+        bill = self.reconciliation.pending_bill(week)
+        return bill.as_dict() if bill is not None else None
+
+    def confirm_bill(self, bill_id: str, request_id: Optional[str] = None) -> dict:
+        return self.reconciliation.confirm_bill(bill_id, request_id).as_dict()
+
+    def void_bill(self, bill_id: str, request_id: Optional[str] = None) -> dict:
+        return self.reconciliation.void_bill(bill_id, request_id).as_dict()
+
+    def bill(self, bill_id: str) -> dict:
+        return self.reconciliation.bill(bill_id).as_dict()
+
+    def bills(self, week: Optional[int] = None) -> List[dict]:
+        return [b.as_dict() for b in self.reconciliation.bills(week)]
+
+    def reconciliation_audit_log(self) -> List[dict]:
+        return self.reconciliation.audit_log()
+
+    def request_result(self, request_id: str) -> Optional[dict]:
+        """Look up the first recorded result of a finance request id."""
+        return self.reconciliation.request_result(request_id)
+

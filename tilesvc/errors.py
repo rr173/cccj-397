@@ -190,3 +190,53 @@ class IdempotencyConflict(FulfillmentError):
 
 class VersionLocked(FulfillmentError):
     """An order that has already shipped copies may not change version."""
+
+
+# ------------------------------------------------------ printer reconciliation
+class ReconciliationError(FulfillmentError):
+    """Base class for printer reconciliation / billing errors."""
+
+
+class InvalidFactory(ReconciliationError):
+    """A printing factory id is empty or otherwise malformed."""
+
+
+class InvalidWeek(ReconciliationError):
+    """A billing week index is not a non-negative integer."""
+
+
+class InvalidPriceSchedule(ReconciliationError):
+    """A tiered price schedule is malformed."""
+
+
+class UnknownBill(ReconciliationError):
+    """No reconciliation bill with that id exists."""
+
+
+class BillPending(ReconciliationError):
+    """This week already has a bill waiting to be signed."""
+
+
+class BillNotPending(ReconciliationError):
+    """The bill is not waiting to be signed (already confirmed or voided)."""
+
+    def __init__(self, bill_id: str, status: str):
+        self.bill_id = bill_id
+        self.status = status
+        super().__init__(f"bill {bill_id!r} is {status}, not pending signature")
+
+
+class MissingConfiguration(ReconciliationError):
+    """A week has outbound lines without a factory or without a price table.
+
+    ``missing`` lists the affected outbound receipt lines.  The week cannot
+    open a new reconciliation bill until every line is fully configured.
+    """
+
+    def __init__(self, week: int, missing: List[dict]):
+        self.week = week
+        self.missing = list(missing)
+        super().__init__(
+            f"week {week} has {len(self.missing)} outbound line(s) with missing "
+            f"printer configuration; cannot open a bill"
+        )

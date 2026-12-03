@@ -13,6 +13,7 @@ from .fulfillment import (
     parse_page,
 )
 from .fulfillment_api import FulfillmentAPI
+from .reconciliation import ReconciliationService, WEEK_SECONDS, week_of
 from .model import DerivedImage, IndexSnapshot, MapVersion, Tile, build_composite, build_index
 from .publisher import Publisher
 from .replica import Replica
@@ -31,6 +32,9 @@ __all__ = [
     "build_composite",
     "FulfillmentService",
     "FulfillmentAPI",
+    "ReconciliationService",
+    "WEEK_SECONDS",
+    "week_of",
     "PrintBatch",
     "Order",
     "AllocationPlan",

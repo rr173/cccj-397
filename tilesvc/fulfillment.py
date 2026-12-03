@@ -413,6 +413,7 @@ class FulfillmentService:
             {"seq": len(self._audit) + 1, "event": event, "at": self.clock.now(), **fields}
         )
 
+    # ------------------------------------------------------- receipt hooks
     # ----------------------------------------------------------- batches
     def register_batch(
         self,
@@ -1153,6 +1154,14 @@ class FulfillmentService:
         with self._lock:
             entry = self._request_fingerprints.get(request_id)
             return entry[1] if entry is not None else None
+
+    def receipts(self) -> List[OutboundReceipt]:
+        """Every committed outbound receipt, in acceptance order."""
+        with self._lock:
+            return [
+                self._receipts[rid]
+                for rid in sorted(self._receipts, key=lambda r: int(r[1:]))
+            ]
 
     # ------------------------------------------------------------- internals
     def _known_version(self, version_id: int, exc_type):
